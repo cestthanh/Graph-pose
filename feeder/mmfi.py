@@ -755,7 +755,7 @@ def collate_fn_padd(batch):
 
     return batch_data
 
-def make_dataloader(dataset, is_training, generator, batch_size, collate_fn_padd = collate_fn_padd):
+def make_dataloader(dataset, is_training, generator, batch_size, collate_fn_padd = collate_fn_padd, num_workers=8, pin_memory=False):
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
@@ -763,7 +763,8 @@ def make_dataloader(dataset, is_training, generator, batch_size, collate_fn_padd
         shuffle=is_training,
         drop_last=is_training,
         generator=generator,
-        num_workers=8
+        num_workers=num_workers,
+        pin_memory=pin_memory
     )
     return loader
 

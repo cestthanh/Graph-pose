@@ -5,11 +5,13 @@ __pycache__/
 # logs
 logs_debug/
 logs/
+*.log
 
 # model weights
 pose_weights/
 
 # others
+*.zip
 *.npz
 *.npy
 *.pt

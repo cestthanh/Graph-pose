@@ -7,6 +7,7 @@ import time
 import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
 from feeder.mmfi import make_dataset, make_dataloader
 from utils import *
 from model.model import GraphPoseFiNet, _weights_init
@@ -28,6 +29,7 @@ if __name__ == '__main__':
     parser.add_argument("--pretrained_weights", action="store_true", help="Use pretrained weights")
     parser.add_argument("--graattention_layers", type=int, default=4, help="Number of layers in the graph attention network")
     parser.add_argument("--agg_mode", type=str, default="attn2", help="Aggregation mode")
+    parser.add_argument("--log_interval", type=int, default=100, help="Print batch metrics every N train batches")
     parser.add_argument("--description", type=str, default="", help="Description of the experiment")
 
     args = parser.parse_args()
@@ -38,13 +40,29 @@ if __name__ == '__main__':
     
     setup_seed(args.seed)
     dataset_root = os.path.expanduser(config['dataset_root'])
+
+    config_train_loader = config.get('train_loader', {})
+    config_val_loader = config.get('val_loader', config.get('validation_loader', {}))
+
+    batch_size = args.batch_size
+    if args.batch_size == parser.get_default('batch_size') and 'batch_size' in config_train_loader:
+        batch_size = config_train_loader['batch_size']
+
+    train_num_workers = args.num_workers
+    if args.num_workers == parser.get_default('num_workers') and 'num_workers' in config_train_loader:
+        train_num_workers = config_train_loader['num_workers']
+    train_pin_memory = config_train_loader.get('pin_memory', False)
+
+    val_batch_size = config_val_loader.get('batch_size', min(args.max_device_batch_size, batch_size))
+    val_num_workers = config_val_loader.get('num_workers', train_num_workers)
+    val_pin_memory = config_val_loader.get('pin_memory', False)
+
     if args.tag == 'debug':
         logs_path = os.path.join('logs_debug', config['dataset_name'], config['setting'], 'pose_scratch', exp_tag)
     else:
         logs_path = os.path.join('logs', config['dataset_name'], config['setting'], 'pose_scratch', exp_tag)
 
     total_epochs = args.total_epoch
-    batch_size = args.batch_size
     load_batch_size = min(args.max_device_batch_size, batch_size)
     assert batch_size % load_batch_size == 0
     steps_per_update = batch_size // load_batch_size
@@ -58,8 +76,8 @@ if __name__ == '__main__':
         print(f"Loading MM-FI dataset from: {dataset_root}")
         train_dataset, val_dataset = make_dataset(config['training_semi'], dataset_root, config)
         rng_generator = torch.manual_seed(config['init_rand_seed'])
-        train_loader = make_dataloader(train_dataset, is_training=True, generator=rng_generator, batch_size=load_batch_size)
-        val_loader = make_dataloader(val_dataset, is_training=False, generator=rng_generator, batch_size=load_batch_size)
+        train_loader = make_dataloader(train_dataset, is_training=True, generator=rng_generator, batch_size=load_batch_size, num_workers=train_num_workers, pin_memory=train_pin_memory)
+        val_loader = make_dataloader(val_dataset, is_training=False, generator=rng_generator, batch_size=val_batch_size, num_workers=val_num_workers, pin_memory=val_pin_memory)
     else:
         print('No dataset!')
 
@@ -118,7 +136,8 @@ if __name__ == '__main__':
        
         pck_iter = [[] for _ in range(5)]
         pck_align_iter = [[] for _ in range(5)]
-        for batch_idx, batch_data in enumerate(train_loader):
+        train_iter = tqdm(train_loader, desc=f"train epoch {epoch}", dynamic_ncols=True)
+        for batch_idx, batch_data in enumerate(train_iter):
             if args.experiment_name == 'graphposefi':
                 csi_data = batch_data['input_wifi-csi'].unsqueeze(-1)
             csi_data = csi_data.to(device) 
@@ -128,7 +147,11 @@ if __name__ == '__main__':
             loss_mpjpe = torch.mean(torch.norm(predicted_pose-pose_gt, dim=-1))
             mpjpe, _, _, _ = calulate_error(predicted_pose.detach().cpu().numpy(), pose_gt.detach().cpu().numpy(), align=False)
             mpjpe_list += mpjpe.tolist()
-            losses.append(loss_mpjpe.item())
+            batch_loss = loss_mpjpe.item()
+            losses.append(batch_loss)
+            train_iter.set_postfix(loss=f"{batch_loss:.4f}")
+            if args.log_interval > 0 and batch_idx % args.log_interval == 0:
+                print(f"epoch={epoch}, batch={batch_idx}, loss={batch_loss:.6f}, lr={optim.param_groups[0]['lr']:.6f}", flush=True)
 
             loss_mpjpe = loss_mpjpe / steps_per_update
             loss_mpjpe.backward()
@@ -160,7 +183,8 @@ if __name__ == '__main__':
             pck_iter = [[] for _ in range(5)]
             pck_align_iter = [[] for _ in range(5)]
             subject_mpjpe = {}
-            for batch_idx, batch_data in enumerate(val_loader):
+            val_iter = tqdm(val_loader, desc=f"val epoch {epoch}", dynamic_ncols=True)
+            for batch_idx, batch_data in enumerate(val_iter):
                 if args.experiment_name == 'graphposefi':
                     val_csi_data = batch_data['input_wifi-csi'].unsqueeze(-1)
                 val_csi_data = val_csi_data.to(device)  
@@ -168,6 +192,7 @@ if __name__ == '__main__':
                 if args.experiment_name == 'graphposefi':
                     predicted_val_pose, _ = model(val_csi_data)               
                 loss = torch.mean(torch.norm(predicted_val_pose-val_pose_gt, dim=-1))
+                val_iter.set_postfix(loss=f"{loss.item():.4f}")
                 # calculate the pck, mpjpe, pampjpe
                 for idx, percentage in enumerate([0.5, 0.4, 0.3, 0.2, 0.1]):
                     pck_iter[idx].append(compute_pck_pckh(predicted_val_pose.permute(0,2,1).detach().cpu().numpy(), val_pose_gt.permute(0,2,1).detach().cpu().numpy(), percentage, align=False, dataset=config['dataset_name']))
